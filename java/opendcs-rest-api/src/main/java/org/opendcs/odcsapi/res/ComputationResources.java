@@ -39,11 +39,13 @@ import decodes.tsdb.CompFilter;
 import decodes.tsdb.ComputationExecution;
 import decodes.tsdb.ConstraintException;
 import decodes.tsdb.DataCollection;
+import decodes.tsdb.DbAlgorithmExecutive;
 import decodes.tsdb.DbCompParm;
 import decodes.tsdb.DbComputation;
 import decodes.tsdb.DbCompResolver;
 import decodes.tsdb.DbIoException;
 import decodes.tsdb.NoSuchObjectException;
+import decodes.tsdb.ParmRef;
 import decodes.tsdb.ProgressListener;
 import decodes.tsdb.TimeSeriesDb;
 import decodes.tsdb.TimeSeriesIdentifier;
@@ -471,14 +473,14 @@ public final class ComputationResources extends OpenDcsResource
 					channel.sendText(diagnostic);
 				}
 
-				List<CTimeSeries> computed = List.of();
+				RunData run = RunData.EMPTY;
 				try
 				{
 					if (contextMap != null)
 					{
 						MDC.setContextMap(contextMap);
 					}
-					computed = executeAndPublishResult(computationId, resolvedComps, startDate, endDate, channel);
+					run = executeAndPublishResult(computationId, resolvedComps, startDate, endDate, channel);
 				}
 				catch (RuntimeException ex)
 				{
@@ -488,7 +490,7 @@ public final class ComputationResources extends OpenDcsResource
 				{
 					try
 					{
-						processOutput(computed, outputList, channel, startTime, endTime);
+						processOutput(run, outputList, channel, startTime, endTime);
 					}
 					catch (RuntimeException ex)
 					{
@@ -734,9 +736,9 @@ public final class ComputationResources extends OpenDcsResource
 	 * anything reaches the database -- so they are collected here and returned to the caller for
 	 * delivery, while the automatic (tasklist driven) path in {@code ComputationApp} saves them.
 	 *
-	 * @return the computed output time series, in memory and not persisted
+	 * @return the inputs the run read and the outputs it computed, in memory and not persisted
 	 */
-	private List<CTimeSeries> executeAndPublishResult(Long computationId, List<DbComputation> comps,
+	private RunData executeAndPublishResult(Long computationId, List<DbComputation> comps,
 			Date startDate, Date endDate, SseChannel channel)
 	{
 		SseProgressListener listener = new SseProgressListener(channel);
@@ -758,7 +760,7 @@ public final class ComputationResources extends OpenDcsResource
 			reportOutputs(outputs, listener);
 
 			channel.sendText(String.format("Computation executed with %d errors", results.numErrors()));
-			return outputs;
+			return new RunData(inputsOf(comps), outputs);
 		}
 		catch (RuntimeException ex)
 		{
@@ -769,8 +771,36 @@ public final class ComputationResources extends OpenDcsResource
 					.mediaType(MediaType.TEXT_PLAIN_TYPE)
 					.data(String.format("Computation failed: %s", describe(ex)))
 					.build());
-			return List.of();
+			return RunData.EMPTY;
 		}
+	}
+
+	/**
+	 * The input series each computation ran against, so a reviewer can compare them with the
+	 * outputs. Read from the executive's parm refs, not the shared DataCollection, because that
+	 * collection also holds the output series.
+	 */
+	static List<CTimeSeries> inputsOf(List<DbComputation> comps)
+	{
+		List<CTimeSeries> inputs = new ArrayList<>();
+		for(DbComputation comp : comps)
+		{
+			DbAlgorithmExecutive executive = comp.getExecutive();
+			if(executive == null)
+			{
+				// Never prepared, so it read nothing.
+				continue;
+			}
+			for(String role : executive.getInputNames())
+			{
+				ParmRef ref = executive.getParmRef(role);
+				if(ref != null && ref.timeSeries != null && ref.timeSeries.getTimeSeriesIdentifier() != null)
+				{
+					inputs.add(ref.timeSeries);
+				}
+			}
+		}
+		return inputs;
 	}
 
 	/** Reports what the run computed, so the trace says what is about to be returned. */
@@ -809,24 +839,20 @@ public final class ComputationResources extends OpenDcsResource
 	 * Publishes the run's results. The computed values travel inline: a manual run writes nothing,
 	 * so there is nothing for the caller to read back from {@code /tsdata} afterwards.
 	 *
-	 * @param computed the time series the run produced, empty if it produced none
+	 * @param run the inputs the run read and the outputs it produced, either empty if it failed
 	 * @param intended parm-derived description of the outputs the computation was meant to write,
 	 *                 used to name them when the run produced nothing
 	 */
-	private void processOutput(List<CTimeSeries> computed, List<TimeSeriesIdentifier> intended,
+	private void processOutput(RunData run, List<TimeSeriesIdentifier> intended,
 			SseChannel channel, Instant startDate, Instant endDate)
 	{
 		Date start = Date.from(startDate);
 		Date end = Date.from(endDate);
-		// A group computation resolves into one concrete computation per trigger and several of
-		// those can share an output series, so key by identifier to get one entry per output
-		// rather than one per resolved computation.
-		Map<String, CTimeSeries> distinct = new LinkedHashMap<>();
-		for(CTimeSeries cts : computed)
-		{
-			TimeSeriesIdentifier tsid = cts.getTimeSeriesIdentifier();
-			distinct.putIfAbsent(tsid != null ? tsid.getUniqueString() : cts.getNameString(), cts);
-		}
+		Map<String, CTimeSeries> distinct = distinctByName(run.outputs());
+		Map<String, CTimeSeries> inputs = distinctByName(run.inputs());
+		// A computation that writes back to its own input (screening in place) holds one series
+		// object for both roles, so its "input" values are already the output. Show it once.
+		inputs.keySet().removeAll(distinct.keySet());
 
 		List<TimeSeriesIdentifier> reported = distinct.values().stream()
 				.map(CTimeSeries::getTimeSeriesIdentifier)
@@ -847,11 +873,35 @@ public final class ComputationResources extends OpenDcsResource
 		results.setData(distinct.values().stream()
 				.map(cts -> DTOMappers.dataMap(cts, start, end, tsdb::flags2display))
 				.toList());
+		results.setInputs(inputs.values().stream()
+				.map(cts -> DTOMappers.dataMap(cts, start, end, tsdb::flags2display))
+				.toList());
 
 		channel.send(channel.newEvent("Results")
 				.mediaType(MediaType.APPLICATION_JSON_TYPE)
 				.data(ApiCompResults.class, results)
 				.build());
+	}
+
+	/**
+	 * One entry per series name. A group computation resolves into one concrete computation per
+	 * trigger, and several of those can share a series.
+	 */
+	static Map<String, CTimeSeries> distinctByName(List<CTimeSeries> series)
+	{
+		Map<String, CTimeSeries> distinct = new LinkedHashMap<>();
+		for(CTimeSeries cts : series)
+		{
+			TimeSeriesIdentifier tsid = cts.getTimeSeriesIdentifier();
+			distinct.putIfAbsent(tsid != null ? tsid.getUniqueString() : cts.getNameString(), cts);
+		}
+		return distinct;
+	}
+
+	/** What a manual run read and what it computed. Neither is written to the database. */
+	record RunData(List<CTimeSeries> inputs, List<CTimeSeries> outputs)
+	{
+		static final RunData EMPTY = new RunData(List.of(), List.of());
 	}
 
 	private static final class SseProgressListener extends ProgressListener

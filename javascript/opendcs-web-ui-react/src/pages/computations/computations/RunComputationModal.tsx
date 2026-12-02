@@ -23,6 +23,7 @@ import {
   HttpMethod,
   type ApiTimeSeriesData,
   type ApiTimeSeriesIdentifier,
+  type ApiTimeSeriesValue,
 } from "opendcs-api";
 import { useApi } from "../../../contexts/app/ApiContext";
 
@@ -42,6 +43,8 @@ interface CompResults {
    * place the run's output exists, and there is nothing to read back from /tsdata.
    */
   data?: ApiTimeSeriesData[];
+  /** The input values the run read, so each computed value can be compared with them. */
+  inputs?: ApiTimeSeriesData[];
 }
 
 type RunStatus = "idle" | "running" | "success" | "error";
@@ -49,6 +52,7 @@ type RunStatus = "idle" | "running" | "success" | "error";
 interface RunRun {
   tsid: ApiTimeSeriesIdentifier;
   results: CompResults | null;
+  inputs: ApiTimeSeriesData[];
   tsData: ApiTimeSeriesData[];
 }
 
@@ -77,30 +81,55 @@ const defaultStart = (): string => {
 
 const defaultEnd = (): string => toDatetimeLocal(new Date());
 
-/** Build a sorted list of unique timestamps across all series. */
-const pivotTimes = (tsData: ApiTimeSeriesData[]): Date[] => {
-  const seen = new Set<number>();
-  tsData.forEach((ts) =>
-    ts.values?.forEach((v) => {
-      if (v.sampleTime) seen.add(v.sampleTime.getTime());
-    }),
-  );
-  return Array.from(seen)
-    .sort((a, b) => a - b)
-    .map((ms) => new Date(ms));
+/**
+ * The payload is parsed straight from the event stream, so timestamps arrive as ISO strings
+ * rather than the Date objects the generated client would have produced.
+ */
+const withDates = (series: ApiTimeSeriesData[] = []): ApiTimeSeriesData[] =>
+  series.map((ts) => ({
+    ...ts,
+    values: ts.values?.map((v) => ({
+      ...v,
+      sampleTime:
+        v.sampleTime === undefined
+          ? undefined
+          : new Date(v.sampleTime as unknown as string),
+    })),
+  }));
+
+/** One table column: a series' values indexed by sample time. */
+interface SeriesColumn {
+  key: string;
+  label: string;
+  byTime: Map<number, ApiTimeSeriesValue>;
+}
+
+const toColumn = (
+  ts: ApiTimeSeriesData,
+  keyPrefix: string,
+  name: string,
+): SeriesColumn => {
+  const byTime = new Map<number, ApiTimeSeriesValue>();
+  ts.values?.forEach((v) => {
+    if (v.sampleTime) byTime.set(v.sampleTime.getTime(), v);
+  });
+  const units = ts.tsid?.storageUnits ? ` (${ts.tsid.storageUnits})` : "";
+  return { key: `${keyPrefix}:${name}`, label: `${name}${units}`, byTime };
 };
 
-/** Look up a value for a given series at a given timestamp. */
-const lookupSample = (ts: ApiTimeSeriesData, time: Date) =>
-  ts.values?.find((v) => v.sampleTime?.getTime() === time.getTime());
+/** Every timestamp in any column, sorted, so each time slice gets one row. */
+const pivotTimes = (columns: SeriesColumn[]): number[] => {
+  const seen = new Set<number>();
+  columns.forEach((c) => c.byTime.forEach((_, ms) => seen.add(ms)));
+  return Array.from(seen).sort((a, b) => a - b);
+};
 
 /**
- * One computed value, with its quality flags when the value carries any. The flag encoding is
+ * One value, with its quality flags when the value carries any. The flag encoding is
  * database specific, so the server sends the rendered form -- screening results in particular
  * are what a reviewer is looking for before deciding whether to keep a run's output.
  */
-const ValueCell: React.FC<{ ts: ApiTimeSeriesData; time: Date }> = ({ ts, time }) => {
-  const sample = lookupSample(ts, time);
+const ValueCell: React.FC<{ sample?: ApiTimeSeriesValue }> = ({ sample }) => {
   if (sample?.value === undefined) return <>–</>;
   const flags = sample.flagsDisplay?.trim();
   return (
@@ -239,6 +268,148 @@ const TraceLog: React.FC<TraceLogProps> = ({ logs, endRef, label, maxHeight }) =
   </div>
 );
 
+const anyValues = (columns: SeriesColumn[]) => columns.some((c) => c.byTime.size > 0);
+
+interface ResultsTableProps {
+  inputs: SeriesColumn[];
+  outputs: SeriesColumn[];
+  t: (key: string) => string;
+}
+
+/**
+ * Inputs and outputs side by side, one row per time slice, so each computed value can be read
+ * against the inputs it came from. The time column stays pinned when the table scrolls sideways.
+ */
+const ResultsTable: React.FC<ResultsTableProps> = ({ inputs, outputs, t }) => {
+  const times = useMemo(() => pivotTimes([...inputs, ...outputs]), [inputs, outputs]);
+  const grouped = inputs.length > 0;
+  const outputClass = (i: number) =>
+    grouped && i === 0 ? "run-results-first-output" : undefined;
+  const timeHeader = (
+    <th rowSpan={grouped ? 2 : 1} className="run-results-time">
+      {t("translation:date_time")}
+    </th>
+  );
+
+  return (
+    <div className="run-results">
+      <Table
+        size="sm"
+        bordered
+        hover
+        className="font-monospace mb-0"
+        style={{ fontSize: "0.8rem" }}
+      >
+        <thead className="table-dark sticky-top">
+          {grouped && (
+            <tr>
+              {timeHeader}
+              <th colSpan={inputs.length}>{t("computations:run.inputs")}</th>
+              {outputs.length > 0 && (
+                <th colSpan={outputs.length} className={outputClass(0)}>
+                  {t("computations:run.outputs")}
+                </th>
+              )}
+            </tr>
+          )}
+          <tr>
+            {!grouped && timeHeader}
+            {inputs.map((c) => (
+              <th key={c.key}>{c.label}</th>
+            ))}
+            {outputs.map((c, i) => (
+              <th key={c.key} className={outputClass(i)}>
+                {c.label}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {times.map((ms) => (
+            <tr key={ms}>
+              <td className="run-results-time text-nowrap">
+                {new Date(ms).toLocaleString()}
+              </td>
+              {inputs.map((c) => (
+                <td key={c.key}>
+                  <ValueCell sample={c.byTime.get(ms)} />
+                </td>
+              ))}
+              {outputs.map((c, i) => (
+                <td key={c.key} className={outputClass(i)}>
+                  <ValueCell sample={c.byTime.get(ms)} />
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </Table>
+    </div>
+  );
+};
+
+interface RunResultProps {
+  run: RunRun;
+  results: CompResults;
+  isGroup: boolean;
+  status: RunStatus;
+  t: (key: string) => string;
+}
+
+const RunResult: React.FC<RunResultProps> = ({ run, results, isGroup, status, t }) => {
+  const unknown = t("computations:run.unknown_ts");
+  const inputs = useMemo(
+    () =>
+      run.inputs.map((ts, i) =>
+        toColumn(ts, `in${i}`, ts.tsid?.uniqueString ?? unknown),
+      ),
+    [run.inputs, unknown],
+  );
+  const outputs = useMemo(
+    () =>
+      run.tsData.map((ts, i) =>
+        toColumn(
+          ts,
+          `out${i}`,
+          ts.tsid?.uniqueString ?? results.tsIds[i]?.uniqueString ?? unknown,
+        ),
+      ),
+    [run.tsData, results.tsIds, unknown],
+  );
+
+  // Said alongside the table, not instead of it: the inputs are still worth seeing when the
+  // run computed nothing.
+  let note: string | null = null;
+  if (results.tsIds.length === 0) {
+    note = t("computations:run.no_outputs");
+  } else if (!anyValues(outputs) && status === "success") {
+    note = `${results.tsIds.map((id) => id.uniqueString ?? unknown).join(", ")} — ${t(
+      "computations:run.no_data",
+    )}`;
+  }
+  const showTable = anyValues(inputs) || anyValues(outputs);
+  if (!showTable && note === null) return null;
+
+  return (
+    <div className="mt-2">
+      {isGroup && (
+        <div
+          className="fw-semibold mb-1 font-monospace"
+          style={{ fontSize: "0.85rem" }}
+        >
+          {run.tsid.uniqueString ?? unknown}
+        </div>
+      )}
+      {note !== null && (
+        <p className="text-muted mb-1" style={{ fontSize: "0.85rem" }}>
+          {note}
+        </p>
+      )}
+      {showTable && <ResultsTable inputs={inputs} outputs={outputs} t={t} />}
+    </div>
+  );
+};
+
 interface ResultsSectionProps {
   runs: RunRun[];
   isGroup: boolean;
@@ -251,106 +422,22 @@ const ResultsSection: React.FC<ResultsSectionProps> = ({
   isGroup,
   status,
   t,
-}) => {
-  const sections = runs.filter((r) => r.results !== null);
-
-  if (sections.length === 0) return null;
-
-  return (
-    <>
-      {sections.map((run) => {
-        const label = run.tsid.uniqueString ?? t("computations:run.unknown_ts");
-        const times = pivotTimes(run.tsData);
-        const hasValues = run.tsData.some((ts) => (ts.values?.length ?? 0) > 0);
-
-        if (run.results!.tsIds.length === 0) {
-          return (
-            <p key={label} className="text-muted mt-1">
-              {isGroup ? (
-                <>
-                  <strong>{label}</strong>:{" "}
-                </>
-              ) : null}
-              {t("computations:run.no_outputs")}
-            </p>
-          );
-        }
-        if (hasValues) {
-          return (
-            <div key={label} className="mt-2">
-              {isGroup && (
-                <div
-                  className="fw-semibold mb-1 font-monospace"
-                  style={{ fontSize: "0.85rem" }}
-                >
-                  {label}
-                </div>
-              )}
-              <div style={{ maxHeight: "18rem", overflowY: "auto" }}>
-                <Table
-                  size="sm"
-                  bordered
-                  hover
-                  className="font-monospace mb-0"
-                  style={{ fontSize: "0.8rem" }}
-                >
-                  <thead className="table-dark sticky-top">
-                    <tr>
-                      <th>{t("translation:date_time")}</th>
-                      {run.tsData.map((ts, i) => (
-                        <th key={ts.tsid?.uniqueString ?? ts.tsid?.key}>
-                          {ts.tsid?.uniqueString ??
-                            run.results!.tsIds[i]?.uniqueString ??
-                            t("computations:run.unknown_ts")}
-                          {ts.tsid?.storageUnits ? ` (${ts.tsid.storageUnits})` : ""}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {times.map((time) => (
-                      <tr key={time.getTime()}>
-                        <td className="text-nowrap">{time.toLocaleString()}</td>
-                        {run.tsData.map((ts) => (
-                          <td key={ts.tsid?.uniqueString ?? ts.tsid?.key}>
-                            <ValueCell ts={ts} time={time} />
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </Table>
-              </div>
-            </div>
-          );
-        }
-        if (status === "success") {
-          return (
-            <p
-              key={label}
-              className="text-muted mt-1 font-monospace"
-              style={{ fontSize: "0.85rem" }}
-            >
-              {isGroup && (
-                <>
-                  <strong>{label}</strong>:{" "}
-                </>
-              )}
-              {run
-                .results!.tsIds.map(
-                  (id) => id.uniqueString ?? t("computations:run.unknown_ts"),
-                )
-                .join(", ")}
-              {" — "}
-              {t("computations:run.no_data")}
-            </p>
-          );
-        }
-        return null;
-      })}
-    </>
-  );
-};
+}) => (
+  <>
+    {runs.map((run, i) =>
+      run.results === null ? null : (
+        <RunResult
+          key={run.tsid.key ?? run.tsid.uniqueString ?? i}
+          run={run}
+          results={run.results}
+          isGroup={isGroup}
+          status={status}
+          t={t}
+        />
+      ),
+    )}
+  </>
+);
 
 export const RunComputationModal: React.FC<Props> = ({
   show,
@@ -440,18 +527,7 @@ export const RunComputationModal: React.FC<Props> = ({
    */
   const readTsData = useCallback(
     (results: CompResults): ApiTimeSeriesData[] => {
-      // The payload is parsed straight from the event stream, so timestamps arrive as ISO
-      // strings rather than the Date objects the generated client would have produced.
-      const data = (results.data ?? []).map((ts) => ({
-        ...ts,
-        values: ts.values?.map((v) => ({
-          ...v,
-          sampleTime:
-            v.sampleTime === undefined
-              ? undefined
-              : new Date(v.sampleTime as unknown as string),
-        })),
-      }));
+      const data = withDates(results.data);
       // Name any output the run described but returned no series for, rather than leaving an
       // unexplained gap in the table.
       const returned = new Set(
@@ -518,8 +594,13 @@ export const RunComputationModal: React.FC<Props> = ({
       const { results, hadError } = await streamComputation(ctx.getUrl(), abort);
       // null signals an SSE ERROR event — caller should not set success status
       if (hadError) return null;
-      if (!results) return { tsid: tsid ?? {}, results, tsData: [] };
-      return { tsid: tsid ?? {}, results, tsData: readTsData(results) };
+      if (!results) return { tsid: tsid ?? {}, results, inputs: [], tsData: [] };
+      return {
+        tsid: tsid ?? {},
+        results,
+        inputs: withDates(results.inputs),
+        tsData: readTsData(results),
+      };
     },
     [computationId, conf, streamComputation, readTsData],
   );
@@ -643,7 +724,7 @@ export const RunComputationModal: React.FC<Props> = ({
   const running = status === "running";
   const hasAnyResults = runs.length > 0;
   const hasValues = runs.some((r) =>
-    r.tsData.some((ts) => (ts.values?.length ?? 0) > 0),
+    [...r.inputs, ...r.tsData].some((ts) => (ts.values?.length ?? 0) > 0),
   );
   const canRun =
     !!computationId &&
